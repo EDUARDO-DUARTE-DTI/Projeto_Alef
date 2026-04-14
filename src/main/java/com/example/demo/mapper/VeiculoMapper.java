@@ -6,7 +6,7 @@ import com.example.demo.model.Parcela;
 import com.example.demo.model.Veiculo;
 import org.mapstruct.Mapper;
 
-@Mapper
+@Mapper(componentModel = "spring")
 public interface VeiculoMapper {
 
     VeiculoResponse toResponse(Veiculo veiculo);
