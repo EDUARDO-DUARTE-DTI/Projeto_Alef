@@ -13,7 +13,6 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
-import java.util.stream.Collectors;
 
 @Component
 public class ConsultarVeiculoUseCase {
@@ -39,7 +38,7 @@ public class ConsultarVeiculoUseCase {
                 .map(n -> new Parcela(n,
                         dadosVeiculo.valor().divide(new BigDecimal(n), 2, RoundingMode.HALF_UP)))
                 .sorted(Comparator.comparing(Parcela::valorParcela).reversed())
-                .collect(Collectors.toList());
+                .toList();
 
         return new Veiculo(
                 dadosVeiculo.nome(),
