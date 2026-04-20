@@ -1,0 +1,12 @@
+services:
+  localstack:
+    image: localstack/localstack:3.5
+    container_name: localstack
+    ports:
+    - "4566:4566"
+    environment:
+    - SERVICES=sqs
+    - DEFAULT_REGION=sa-east-1
+    - LOCALSTACK_AUTH_TOKEN=ls-WatEQASe-ZOQe-Yiha-mOno-9850sEHIb7be
+    volumes:
+    - "./init-scripts:/etc/localstack/init/ready.d"

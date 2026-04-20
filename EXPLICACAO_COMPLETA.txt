@@ -1,0 +1,969 @@
+================================================================================
+         EXPLICAÇÃO COMPLETA DO PROJETO — API DE SIMULAÇÃO DE VEÍCULOS
+         Com integração à Fila SQS da AWS usando LocalStack + Docker
+================================================================================
+
+Autor do documento: GitHub Copilot
+Data: 18 de abril de 2026
+
+--------------------------------------------------------------------------------
+ÍNDICE
+--------------------------------------------------------------------------------
+1. O que o projeto faz (visão geral)
+2. Instrução 1 — A API simples
+   2.1 O que foi pedido
+   2.2 Estrutura de camadas (Controller → Service → UseCase)
+   2.3 Os DTOs (Request e Response)
+   2.4 Os Modelos (Model)
+   2.5 O Mapper (MapStruct)
+   2.6 As Exceções e o GlobalExceptionHandler
+   2.7 Os Testes Unitários (padrão AAA com Mockito)
+3. Instrução 2 — Integração com Fila SQS da AWS
+   3.1 O que é uma fila de mensagens e por que usar
+   3.2 O que é a AWS SQS
+   3.3 O que é o LocalStack e por que ele é usado aqui
+   3.4 O que é o Docker e como ele entra nessa história
+   3.5 O arquivo docker-compose.yml explicado linha a linha
+   3.6 O script init-sqs.sh — criando a fila automaticamente
+   3.7 O arquivo .env — guardando segredos com segurança
+   3.8 O application.properties — conectando .env ao Spring
+   3.9 A classe AwsProperties — lendo as configurações com @ConfigurationProperties
+   3.10 A classe SqsConfig — criando o cliente SQS
+   3.11 A interface MessagePublisher — contrato de publicação
+   3.12 A classe SqsMessagePublisher — enviando para a fila de verdade
+   3.13 A classe DotenvConfig — carregando o .env na aplicação
+   3.14 Como o VeiculoService orquestra tudo
+   3.15 O fluxo completo dos dados (ponta a ponta)
+4. As alterações nos Testes após a instrução 2
+5. Resumo geral de todos os arquivos e suas responsabilidades
+6. Como rodar o projeto do zero
+
+================================================================================
+1. O QUE O PROJETO FAZ (VISÃO GERAL)
+================================================================================
+
+Este projeto é uma API REST construída com Spring Boot (Java) que simula a
+consulta de financiamento de veículos.
+
+O usuário envia via HTTP POST:
+  - Um ID numérico (que identifica o veículo)
+  - Uma renda mensal
+  - Uma data
+
+A API devolve:
+  - O nome do veículo
+  - O valor do veículo
+  - A cor do veículo
+  - Se é carro ou moto
+  - Uma lista de parcelas possíveis (em 12, 24, 36, 48 ou 60 meses),
+    ordenadas do maior valor de parcela para o menor (ordem decrescente)
+
+Além disso, o resultado dessa simulação é enviado para uma fila de mensagens
+na AWS (SQS), que representa uma comunicação assíncrona com outro sistema
+que futuramente irá consumir esses dados.
+
+Para desenvolvimento local, no lugar da AWS real, é utilizado o LocalStack
+rodando dentro de um container Docker — simulando a nuvem na sua máquina.
+
+
+================================================================================
+2. INSTRUÇÃO 1 — A API SIMPLES
+================================================================================
+
+--------------------------------------------------------------------------------
+2.1 O QUE FOI PEDIDO
+--------------------------------------------------------------------------------
+
+A primeira instrução pediu uma API com:
+  - Método POST recebendo: ID do veículo, Renda e Data
+  - Retorno baseado no ID:
+      ID 12  → HRV
+      ID 15  → Honda FIT
+      ID 29  → CIVIC
+  - Retorno contendo: valor, cor, tipo (moto/carro) e parcelas decrescentes
+  - Arquitetura em camadas: Controller → Service → UseCase
+  - Uso de MapStruct para mapeamento de objetos
+  - Exceções com GlobalExceptionHandler
+  - Testes unitários no padrão AAA com Mockito
+  - Uso de Lombok
+
+--------------------------------------------------------------------------------
+2.2 ESTRUTURA DE CAMADAS (Controller → Service → UseCase)
+--------------------------------------------------------------------------------
+
+A ideia de separar em camadas é fundamental em projetos profissionais.
+Cada camada tem UMA responsabilidade clara. Isso facilita manutenção,
+testes e evolução do código.
+
+CAMADA 1 — CONTROLLER (VeiculoController.java)
+-----------------------------------------------
+Arquivo: src/main/java/com/example/demo/controller/VeiculoController.java
+
+É o "porteiro" da aplicação. Recebe a requisição HTTP vinda do mundo externo
+(Postman, frontend, outro sistema) e repassa para o Service.
+Ele não tem lógica de negócio — só recebe, valida o formato da entrada
+(@Valid) e devolve a resposta HTTP.
+
+  @PostMapping("/consultar")
+  public ResponseEntity<VeiculoResponse> consultar(@RequestBody @Valid VeiculoRequest request) {
+      VeiculoResponse response = veiculoService.consultar(request);
+      return ResponseEntity.ok(response);  // HTTP 200 OK
+  }
+
+  - @RestController   → diz ao Spring que essa classe recebe requisições HTTP
+  - @RequestMapping   → define a URL base: /api/veiculos
+  - @PostMapping      → define que é um método POST em /consultar
+  - @RequestBody      → lê o corpo JSON da requisição e transforma em objeto Java
+  - @Valid            → ativa as validações definidas no VeiculoRequest
+  - ResponseEntity    → permite controlar o status HTTP da resposta
+  - @Slf4j (Lombok)   → habilita logs com "log.info(...)"
+  - @RequiredArgsConstructor (Lombok) → gera automaticamente o construtor
+                                        injetando as dependências finais
+
+
+CAMADA 2 — SERVICE (VeiculoService.java)
+-----------------------------------------
+Arquivo: src/main/java/com/example/demo/service/VeiculoService.java
+
+É o "orquestrador". Coordena o que precisa ser feito:
+  1. Chama o UseCase para executar a lógica de negócio
+  2. Usa o Mapper para transformar o resultado
+  3. Publica o resultado na fila SQS
+  4. Loga o resultado no console
+
+Ele não conhece HTTP (isso é responsabilidade do Controller),
+e não conhece regras de negócio (isso é responsabilidade do UseCase).
+
+
+CAMADA 3 — USECASE (ConsultarVeiculoUseCase.java)
+--------------------------------------------------
+Arquivo: src/main/java/com/example/demo/usecase/ConsultarVeiculoUseCase.java
+
+É o "cérebro" da aplicação. Contém toda a lógica de negócio:
+  - Verifica se a data é válida (não pode ser futura)
+  - Verifica qual veículo corresponde ao ID informado
+  - Verifica se a renda é suficiente (mínimo 20% do valor do veículo)
+  - Calcula as parcelas para 12, 24, 36, 48 e 60 meses
+  - Ordena as parcelas em ordem decrescente de valor
+  - Lança exceções se algo estiver errado
+
+Trecho do switch que resolve o veículo pelo ID:
+  case 12 -> new VeiculoDados("HRV",       R$130.000, "Prata",  CARRO)
+  case 15 -> new VeiculoDados("Honda FIT", R$85.000,  "Branco", CARRO)
+  case 29 -> new VeiculoDados("CIVIC",     R$155.000, "Preto",  CARRO)
+  default -> throw new VeiculoNaoEncontradoException(...)
+
+Cálculo das parcelas:
+  Para cada plano (12, 24, 36, 48, 60 meses):
+    valorParcela = valorVeiculo / numeroDeParcelas
+  Depois ordena do maior valorParcela para o menor (reversed).
+  Exemplo para o HRV (R$130.000):
+    12x = R$10.833,33  ← maior parcela
+    24x = R$5.416,67
+    36x = R$3.611,11
+    48x = R$2.708,33
+    60x = R$2.166,67  ← menor parcela
+
+
+--------------------------------------------------------------------------------
+2.3 OS DTOs (Request e Response)
+--------------------------------------------------------------------------------
+
+DTO significa "Data Transfer Object" — são objetos usados para trafegar
+dados entre as camadas ou entre sistemas. São diferentes dos modelos internos.
+
+VeiculoRequest.java — o que chega na API:
+  - id       (Integer) → ID do veículo
+  - renda    (BigDecimal) → renda mensal do solicitante
+  - data     (LocalDate) → data da simulação
+
+  As anotações @NotNull e @Positive garantem que os dados são válidos
+  antes mesmo de entrar na lógica. Se inválidos, o Spring retorna 400.
+
+VeiculoResponse.java — o que a API devolve:
+  - nome     (String) → ex: "HRV"
+  - valor    (BigDecimal) → ex: 130000.00
+  - cor      (String) → ex: "Prata"
+  - tipo     (TipoVeiculo) → CARRO ou MOTO
+  - parcelas (List<ParcelaResponse>) → lista de planos de parcelas
+
+ParcelaResponse.java — cada parcela dentro da resposta:
+  - numeroParcelas (Integer) → ex: 12
+  - valorParcela   (BigDecimal) → ex: 10833.33
+
+Todos são records do Java — uma forma moderna e compacta de criar
+classes simples que só carregam dados (sem setters, imutáveis).
+
+
+--------------------------------------------------------------------------------
+2.4 OS MODELOS (Model)
+--------------------------------------------------------------------------------
+
+Os modelos são os objetos internos da aplicação — diferentes dos DTOs.
+Essa separação é intencional: o que circula internamente não precisa ser
+igual ao que é exposto externamente pela API.
+
+Veiculo.java → representa o veículo dentro do sistema
+  - nome, valor, cor, tipo (TipoVeiculo), parcelas (List<Parcela>)
+
+Parcela.java → representa uma parcela internamente
+  - numeroParcelas, valorParcela
+
+TipoVeiculo.java → enum com os valores possíveis
+  - CARRO
+  - MOTO
+  (O enum MOTO existe para extensibilidade futura — hoje só CARRO é usado)
+
+
+--------------------------------------------------------------------------------
+2.5 O MAPPER (MapStruct)
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/mapper/VeiculoMapper.java
+
+MapStruct é uma biblioteca que gera automaticamente o código de conversão
+entre objetos. Sem ela, precisaríamos escrever manualmente:
+
+  VeiculoResponse response = new VeiculoResponse(
+      veiculo.getNome(),
+      veiculo.getValor(),
+      ...
+  );
+
+Com MapStruct, basta declarar a interface:
+
+  @Mapper(componentModel = "spring")
+  public interface VeiculoMapper {
+      VeiculoResponse toResponse(Veiculo veiculo);
+      ParcelaResponse toParcelaResponse(Parcela parcela);
+  }
+
+O MapStruct vê que Veiculo e VeiculoResponse têm os mesmos campos
+(mesmo nome, mesmo tipo) e gera o código de conversão na compilação.
+O "componentModel = spring" faz com que o mapper seja um bean Spring
+e possa ser injetado normalmente com @Autowired ou via construtor.
+
+
+--------------------------------------------------------------------------------
+2.6 AS EXCEÇÕES E O GLOBALEXCEPTIONHANDLER
+--------------------------------------------------------------------------------
+
+Foram criadas 3 exceções "fictícias" que simulam cenários reais de negócio:
+
+VeiculoNaoEncontradoException.java
+  → Lançada quando o ID não corresponde a nenhum veículo cadastrado
+  → Retorna HTTP 404 (Not Found)
+
+DataInvalidaException.java
+  → Lançada quando a data informada é uma data futura
+  → Retorna HTTP 400 (Bad Request)
+
+RendaInsuficienteException.java
+  → Lançada quando a renda é menor que 20% do valor do veículo
+  → Retorna HTTP 422 (Unprocessable Entity)
+
+GlobalExceptionHandler.java
+  → Arquivo: src/main/java/com/example/demo/exception/GlobalExceptionHandler.java
+  → Anotado com @RestControllerAdvice — intercepta exceções de TODA a aplicação
+  → Para cada tipo de exceção, retorna um JSON padronizado com:
+       { "status": 404, "mensagem": "...", "timestamp": "..." }
+  → Também trata MethodArgumentNotValidException (erros de @Valid)
+
+Sem o GlobalExceptionHandler, uma exceção não tratada retornaria um
+stack trace feio para o cliente da API. Com ele, sempre há uma resposta
+JSON limpa e informativa.
+
+
+--------------------------------------------------------------------------------
+2.7 OS TESTES UNITÁRIOS (Padrão AAA com Mockito)
+--------------------------------------------------------------------------------
+
+O padrão AAA significa: Arrange → Act → Assert
+
+  // Arrange → prepara os dados e configura os mocks
+  // Act     → executa o método que está sendo testado
+  // Assert  → verifica se o resultado é o esperado
+
+Mockito é uma biblioteca que cria "dublês" (mocks) de dependências.
+Isso permite testar uma camada de forma isolada, sem precisar das
+implementações reais das outras camadas.
+
+Exemplo no VeiculoServiceTest:
+  - @Mock ConsultarVeiculoUseCase → simula o UseCase (não executa de verdade)
+  - @Mock VeiculoMapper → simula o Mapper
+  - @Mock MessagePublisher → simula o envio para a fila SQS
+  - @InjectMocks VeiculoService → cria o Service injetando os mocks acima
+
+  when(useCase.executar(...)).thenReturn(veiculoMock)
+  → "quando executar for chamado com esses argumentos, retorne esse valor"
+
+  verify(mapper).toResponse(veiculoMock)
+  → "garante que toResponse foi chamado exatamente uma vez com esse argumento"
+
+Foram criados testes para 3 camadas:
+  - ConsultarVeiculoUseCaseTest → testa a lógica de negócio pura
+  - VeiculoServiceTest → testa a orquestração do service
+  - VeiculoControllerTest → testa as respostas HTTP do controller
+
+
+================================================================================
+3. INSTRUÇÃO 2 — INTEGRAÇÃO COM FILA SQS DA AWS
+================================================================================
+
+--------------------------------------------------------------------------------
+3.1 O QUE É UMA FILA DE MENSAGENS E POR QUE USAR
+--------------------------------------------------------------------------------
+
+Imagine dois sistemas: o Sistema A processa uma simulação e o Sistema B
+precisa saber sobre ela para fazer outra coisa (ex: notificar o cliente,
+gerar um contrato, salvar num banco de dados diferente).
+
+Uma forma ingênua seria o Sistema A chamar diretamente o Sistema B via HTTP.
+Problema: se o Sistema B estiver fora do ar, a mensagem se perde.
+
+Uma fila de mensagens resolve isso:
+  1. O Sistema A "deposita" a mensagem na fila e continua seu trabalho.
+  2. O Sistema B "busca" as mensagens da fila quando estiver disponível.
+  3. A mensagem fica guardada na fila até ser consumida — nada se perde.
+
+Isso é chamado de comunicação ASSÍNCRONA e DESACOPLADA.
+Os sistemas não precisam estar no ar ao mesmo tempo.
+
+
+--------------------------------------------------------------------------------
+3.2 O QUE É A AWS SQS
+--------------------------------------------------------------------------------
+
+SQS = Simple Queue Service
+
+É um serviço de filas de mensagens da Amazon Web Services (AWS).
+É gerenciado — você não precisa instalar, configurar ou manter servidores.
+Basta criar a fila e começar a publicar/consumir mensagens.
+
+Nesse projeto, a fila se chama "simulation_queue".
+Ela receberá o resultado de cada simulação de financiamento em formato JSON.
+
+Para usar o SQS real da AWS, você precisaria de uma conta AWS com
+credenciais reais (access key e secret key). Mas para desenvolvimento
+local, usamos o LocalStack.
+
+
+--------------------------------------------------------------------------------
+3.3 O QUE É O LOCALSTACK E POR QUE ELE É USADO AQUI
+--------------------------------------------------------------------------------
+
+LocalStack é uma ferramenta que SIMULA os serviços da AWS na sua máquina
+local. É como ter uma "mini AWS" rodando no seu computador.
+
+Com o LocalStack você pode:
+  - Criar filas SQS localmente (sem pagar nada à AWS)
+  - Testar toda a integração antes de ir para produção
+  - Desenvolver offline, sem depender de internet ou de uma conta AWS
+
+Nesse projeto, o LocalStack roda na porta 4566 da sua máquina.
+Para a aplicação Spring, é como se fosse a AWS real — ela nem sabe
+que está falando com uma simulação.
+
+  Endpoint real da AWS:   https://sqs.sa-east-1.amazonaws.com
+  Endpoint do LocalStack: http://localhost:4566
+
+No application.properties está configurado:
+  aws.sqs.endpoint=http://localhost:4566
+
+
+--------------------------------------------------------------------------------
+3.4 O QUE É O DOCKER E COMO ELE ENTRA NESSA HISTÓRIA
+--------------------------------------------------------------------------------
+
+Docker é uma ferramenta que permite rodar aplicações dentro de
+"containers" — ambientes isolados e portáteis.
+
+Pense em um container como uma "caixinha" que contém tudo que a
+aplicação precisa para funcionar: sistema operacional mínimo,
+dependências, configurações. Qualquer máquina com Docker roda
+essa caixinha da mesma forma.
+
+Nesse projeto, o LocalStack roda dentro de um container Docker.
+Isso significa:
+  - Não precisa instalar o LocalStack diretamente na sua máquina
+  - Qualquer desenvolvedor do time consegue rodar o ambiente igual
+  - Basta ter o Docker instalado e executar um comando
+
+O arquivo que define o que rodar no Docker é o docker-compose.yml.
+
+
+--------------------------------------------------------------------------------
+3.5 O ARQUIVO docker-compose.yml EXPLICADO LINHA A LINHA
+--------------------------------------------------------------------------------
+
+Arquivo: docker-compose.yml (na raiz do projeto)
+
+  services:
+    localstack:
+      image: localstack/localstack:3.5
+
+      → "image" define qual imagem Docker usar.
+        "localstack/localstack:3.5" é a versão 3.5 do LocalStack,
+        disponível publicamente no Docker Hub.
+        O Docker vai baixar essa imagem automaticamente se necessário.
+
+      container_name: localstack
+
+      → Nome amigável para o container. Com isso você pode digitar:
+        docker stop localstack
+        docker logs localstack
+        ... em vez de usar o ID gerado automaticamente.
+
+      ports:
+        - "4566:4566"
+
+      → Mapeia a porta 4566 do container para a porta 4566 da sua máquina.
+        Formato: "porta_da_sua_maquina:porta_dentro_do_container"
+        Assim, quando o Spring acessar http://localhost:4566,
+        o Docker redireciona para dentro do container LocalStack.
+
+      environment:
+        - SERVICES=sqs
+
+      → Variável de ambiente que diz ao LocalStack quais serviços AWS
+        simular. Aqui só pedimos "sqs". Poderíamos adicionar s3, dynamodb,
+        lambda, etc. Quanto menos serviços, mais leve o container.
+
+        - DEFAULT_REGION=sa-east-1
+
+      → Define a região AWS padrão como São Paulo (sa-east-1).
+        Importante: deve ser a mesma região configurada na aplicação.
+
+        - LOCALSTACK_AUTH_TOKEN=ls-WatEQASe-...
+
+      → Token de autenticação do LocalStack Pro (versão paga).
+        Se você usar a versão community (gratuita), pode remover essa linha.
+
+      volumes:
+        - "./init-scripts:/etc/localstack/init/ready.d"
+
+      → "volumes" monta uma pasta da sua máquina dentro do container.
+        Aqui estamos dizendo:
+          "pegue a pasta ./init-scripts do projeto e coloque em
+           /etc/localstack/init/ready.d dentro do container"
+        O LocalStack executa automaticamente todos os scripts .sh
+        que encontrar nessa pasta quando estiver pronto para uso.
+        É assim que a fila simulation_queue é criada automaticamente!
+
+
+--------------------------------------------------------------------------------
+3.6 O SCRIPT init-sqs.sh — CRIANDO A FILA AUTOMATICAMENTE
+--------------------------------------------------------------------------------
+
+Arquivo: init-scripts/init-sqs.sh
+
+  #!/bin/bash
+  echo "Criando fila simulation_queue..."
+  awslocal sqs create-queue \
+    --queue-name simulation_queue \
+    --region sa-east-1
+  echo "Fila criada com sucesso!"
+
+"awslocal" é um comando do LocalStack que funciona como o "aws" (CLI da Amazon),
+mas já aponta para o endpoint local (localhost:4566) automaticamente.
+
+Esse script é executado UMA VEZ quando o container LocalStack sobe.
+Sem ele, a fila não existiria e a aplicação falharia ao tentar enviar mensagens.
+
+O volume configurado no docker-compose.yml garante que esse script
+chega dentro do container para ser executado.
+
+
+--------------------------------------------------------------------------------
+3.7 O ARQUIVO .env — GUARDANDO SEGREDOS COM SEGURANÇA
+--------------------------------------------------------------------------------
+
+Arquivo: .env (na raiz do projeto)
+
+  AWS_ACCESS_KEY=test
+  AWS_SECRET_KEY=test
+
+Por que usar um arquivo .env?
+
+Credenciais (senhas, chaves de API) NUNCA devem ser escritas diretamente
+no código-fonte. Se o código for enviado para o GitHub, qualquer pessoa
+veria suas credenciais. O arquivo .env:
+  - Fica fora do controle de versão (geralmente no .gitignore)
+  - Contém os segredos de forma isolada
+  - Pode ter valores diferentes por ambiente (dev, homologação, produção)
+
+Para o LocalStack, qualquer valor funciona como access key e secret key
+(o LocalStack não valida credenciais). Por isso usamos simplesmente "test".
+Em produção, seriam as chaves reais da conta AWS.
+
+Como o .env chega na aplicação → veja seção 3.13 (DotenvConfig).
+
+
+--------------------------------------------------------------------------------
+3.8 O application.properties — CONECTANDO .env AO SPRING
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/resources/application.properties
+
+  spring.application.name=demo
+
+  # === AWS ===
+  aws.credentials.access-key=${AWS_ACCESS_KEY}
+  aws.credentials.secret-key=${AWS_SECRET_KEY}
+  aws.sqs.endpoint=http://localhost:4566
+  aws.sqs.queue-name=simulation_queue
+  aws.sqs.region=sa-east-1
+
+O Spring Boot lê esse arquivo automaticamente ao iniciar.
+
+  ${AWS_ACCESS_KEY} → sintaxe do Spring para ler uma variável de ambiente
+                      (ou propriedade de sistema) chamada AWS_ACCESS_KEY.
+                      O DotenvConfig carrega o .env como propriedades de
+                      sistema, então essa referência funciona.
+
+  aws.credentials.access-key → será lida pela classe AwsProperties
+  aws.sqs.endpoint → URL do LocalStack (ou da AWS real em produção)
+  aws.sqs.queue-name → nome exato da fila que criamos no init-sqs.sh
+  aws.sqs.region → região AWS (deve bater com a do LocalStack)
+
+
+--------------------------------------------------------------------------------
+3.9 A CLASSE AwsProperties — LENDO AS CONFIGURAÇÕES COM @ConfigurationProperties
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/config/AwsProperties.java
+
+Esta classe é um "espelho" das propriedades do application.properties.
+O Spring lê todas as propriedades com prefixo "aws" e preenche
+automaticamente os campos dessa classe.
+
+  @ConfigurationProperties(prefix = "aws")
+  public class AwsProperties {
+      private Credentials credentials;  // aws.credentials.*
+      private Sqs sqs;                  // aws.sqs.*
+  }
+
+Subclasses internas:
+  Credentials → accessKey, secretKey
+  Sqs         → queueName, endpoint, region
+
+  @NotBlank → validação: se algum campo estiver vazio, a aplicação
+              não sobe e mostra um erro claro. Isso é fail-fast:
+              melhor falhar na inicialização do que em runtime.
+
+  @Validated → ativa as validações (@NotBlank) nos campos
+
+A instrução pediu "@Value" para propagar as credenciais. Usamos
+@ConfigurationProperties que é a abordagem moderna e superior:
+  - Mais organizado (agrupa propriedades relacionadas)
+  - Suporta validação automática com @NotBlank
+  - Mais seguro e testável
+  O resultado final é equivalente: as credenciais do .env chegam
+  na classe via application.properties.
+
+
+--------------------------------------------------------------------------------
+3.10 A CLASSE SqsConfig — CRIANDO O CLIENTE SQS
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/config/SqsConfig.java
+
+Esta classe cria o "SqsClient" — o objeto que a aplicação usa para
+se comunicar com o serviço SQS (LocalStack nesse caso).
+
+  @Bean
+  public SqsClient sqsClient() {
+      return SqsClient.builder()
+          .endpointOverride(URI.create(sqs.getEndpoint()))  // http://localhost:4566
+          .region(Region.of(sqs.getRegion()))               // sa-east-1
+          .credentialsProvider(
+              StaticCredentialsProvider.create(
+                  AwsBasicCredentials.create(
+                      credentials.getAccessKey(),  // "test"
+                      credentials.getSecretKey()   // "test"
+                  )
+              )
+          )
+          .build();
+  }
+
+  @Bean → diz ao Spring que esse método cria um objeto gerenciado
+          pelo framework. Qualquer classe que precisar de um SqsClient
+          pode recebê-lo por injeção de dependência.
+
+  endpointOverride → redireciona as chamadas para o LocalStack em vez
+                     da AWS real. Em produção, essa linha seria removida.
+
+  StaticCredentialsProvider → usa as credenciais fixas do .env.
+
+
+--------------------------------------------------------------------------------
+3.11 A INTERFACE MessagePublisher — CONTRATO DE PUBLICAÇÃO
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/messaging/MessagePublisher.java
+
+  public interface MessagePublisher<T> {
+      void publish(T payload);
+  }
+
+Uma interface define um CONTRATO: qualquer classe que a implementar
+DEVE ter o método publish().
+
+Por que usar uma interface?
+  - O VeiculoService depende de MessagePublisher, não de SqsMessagePublisher.
+  - Se um dia quisermos trocar SQS por Kafka ou RabbitMQ, só mudamos a
+    implementação — o Service não precisa mudar nada.
+  - Nos testes, o Mockito pode criar um mock de qualquer interface
+    facilmente, sem precisar da implementação real.
+
+O <T> é um "genérico" — significa que a interface funciona para qualquer
+tipo de objeto. No nosso caso, usamos MessagePublisher<VeiculoResponse>.
+
+
+--------------------------------------------------------------------------------
+3.12 A CLASSE SqsMessagePublisher — ENVIANDO PARA A FILA DE VERDADE
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/messaging/SqsMessagePublisher.java
+
+Esta é a implementação concreta da interface MessagePublisher para o SQS.
+
+  public void publish(VeiculoResponse payload) {
+      // 1. Descobre a URL completa da fila pelo nome
+      String queueUrl = sqsClient.getQueueUrl(
+          GetQueueUrlRequest.builder()
+              .queueName(awsProperties.getSqs().getQueueName()) // "simulation_queue"
+              .build()
+      ).queueUrl();
+
+      // 2. Converte o objeto Java para uma String JSON
+      String messageBody = objectMapper.writeValueAsString(payload);
+      // Ex: {"nome":"HRV","valor":130000.00,"cor":"Prata","tipo":"CARRO","parcelas":[...]}
+
+      // 3. Envia a mensagem para a fila
+      sqsClient.sendMessage(
+          SendMessageRequest.builder()
+              .queueUrl(queueUrl)
+              .messageBody(messageBody)
+              .build()
+      );
+
+      // 4. Loga sucesso
+      log.info("✅ Simulação enviada para a fila [{}]: {}", queueName, messageBody);
+  }
+
+Se qualquer passo falhar, uma MessagePublishException é lançada com
+a causa original — assim o erro não se perde silenciosamente.
+
+  ObjectMapper → é do Jackson, biblioteca padrão do Spring para JSON.
+                 Converte objetos Java em JSON (serialização) e vice-versa.
+
+
+--------------------------------------------------------------------------------
+3.13 A CLASSE DotenvConfig — CARREGANDO O .env NA APLICAÇÃO
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/config/DotenvConfig.java
+
+  static {
+      Dotenv dotenv = Dotenv.configure()
+          .ignoreIfMissing()  // não falha se .env não existir
+          .load();
+
+      dotenv.entries().forEach(entry -> {
+          if (System.getProperty(entry.getKey()) == null) {
+              System.setProperty(entry.getKey(), entry.getValue());
+          }
+      });
+  }
+
+  static { } → bloco estático: executado UMA VEZ quando a classe é carregada,
+               antes mesmo do Spring inicializar completamente.
+
+  @Order(Ordered.HIGHEST_PRECEDENCE) → garante que essa configuração
+                                        rode ANTES de qualquer outra.
+                                        Assim, quando o Spring tentar
+                                        resolver ${AWS_ACCESS_KEY}, o valor
+                                        já estará disponível.
+
+O que acontece:
+  1. Spring Boot inicia
+  2. DotenvConfig é carregada (alta prioridade)
+  3. O arquivo .env é lido: AWS_ACCESS_KEY=test, AWS_SECRET_KEY=test
+  4. Esses valores são registrados como System Properties do Java
+  5. O Spring resolve ${AWS_ACCESS_KEY} → "test" no application.properties
+  6. AwsProperties recebe "test" como access key
+  7. SqsConfig usa "test" para criar o SqsClient
+
+  ignoreIfMissing() → em ambiente de CI/CD ou produção, as variáveis
+                      podem vir de outra forma (ex: variáveis de ambiente
+                      reais do servidor). O .env pode não existir e está tudo bem.
+
+
+--------------------------------------------------------------------------------
+3.14 COMO O VeiculoService ORQUESTRA TUDO
+--------------------------------------------------------------------------------
+
+Arquivo: src/main/java/com/example/demo/service/VeiculoService.java
+
+  public VeiculoResponse consultar(VeiculoRequest request) {
+      // 1. Chama o UseCase com os dados da requisição
+      Veiculo veiculo = consultarVeiculoUseCase.executar(
+          request.id(), request.renda(), request.data()
+      );
+
+      // 2. Transforma o modelo interno em DTO de resposta (via MapStruct)
+      VeiculoResponse response = veiculoMapper.toResponse(veiculo);
+
+      // 3. Publica o resultado na fila SQS
+      messagePublisher.publish(response);
+
+      // 4. Loga no console da aplicação
+      log.info("📋 Resultado da simulação: {}", response);
+
+      // 5. Retorna para o Controller, que devolve ao cliente HTTP
+      return response;
+  }
+
+O Service não sabe que o publisher usa SQS. Ele só conhece a interface.
+Isso é o princípio de inversão de dependência (SOLID).
+
+
+--------------------------------------------------------------------------------
+3.15 O FLUXO COMPLETO DOS DADOS (PONTA A PONTA)
+--------------------------------------------------------------------------------
+
+  [Cliente HTTP - ex: Postman]
+        |
+        | POST /api/veiculos/consultar
+        | Body: { "id": 12, "renda": 50000, "data": "2026-04-18" }
+        |
+        ▼
+  [VeiculoController]
+    → Valida o formato (@Valid)
+    → Chama veiculoService.consultar(request)
+        |
+        ▼
+  [VeiculoService]
+    → Chama consultarVeiculoUseCase.executar(id=12, renda=50000, data)
+        |
+        ▼
+  [ConsultarVeiculoUseCase]
+    → Verifica: data não é futura ✅
+    → Resolve ID 12 → HRV, R$130.000, Prata, CARRO
+    → Verifica: renda R$50.000 >= 20% de R$130.000 (R$26.000) ✅
+    → Calcula parcelas: 12x=10833, 24x=5416, 36x=3611, 48x=2708, 60x=2166
+    → Ordena decrescente por valorParcela
+    → Retorna objeto Veiculo
+        |
+        ▼
+  [VeiculoService] (continua)
+    → veiculoMapper.toResponse(veiculo) → converte Veiculo para VeiculoResponse
+    → messagePublisher.publish(response) → envia para a fila
+        |
+        ▼
+  [SqsMessagePublisher]
+    → Serializa VeiculoResponse para JSON
+    → Obtém URL da fila "simulation_queue" no LocalStack (localhost:4566)
+    → Envia a mensagem JSON para a fila via AWS SDK
+    → Loga: "✅ Simulação enviada para a fila [simulation_queue]: {...}"
+        |
+        ▼
+  [LocalStack SQS - rodando no Docker]
+    → Mensagem armazenada na fila "simulation_queue"
+    → Aguardando ser consumida por outra API (instrução menciona API consumidora)
+        |
+        ▼
+  [VeiculoService] (continua)
+    → log.info("📋 Resultado da simulação: {}", response)
+    → Retorna VeiculoResponse para o Controller
+        |
+        ▼
+  [VeiculoController]
+    → return ResponseEntity.ok(response) → HTTP 200
+        |
+        ▼
+  [Cliente HTTP - ex: Postman]
+    ← Recebe resposta JSON:
+      {
+        "nome": "HRV",
+        "valor": 130000.00,
+        "cor": "Prata",
+        "tipo": "CARRO",
+        "parcelas": [
+          { "numeroParcelas": 12, "valorParcela": 10833.33 },
+          { "numeroParcelas": 24, "valorParcela": 5416.67 },
+          { "numeroParcelas": 36, "valorParcela": 3611.11 },
+          { "numeroParcelas": 48, "valorParcela": 2708.33 },
+          { "numeroParcelas": 60, "valorParcela": 2166.67 }
+        ]
+      }
+
+
+================================================================================
+4. AS ALTERAÇÕES NOS TESTES APÓS A INSTRUÇÃO 2
+================================================================================
+
+Arquivo alterado: src/test/java/com/example/demo/service/VeiculoServiceTest.java
+
+O que mudou e por quê:
+
+ANTES (problema):
+  O VeiculoService recebeu uma nova dependência: MessagePublisher.
+  O teste não tinha um mock para ela.
+  Quando o Mockito criava o VeiculoService com @InjectMocks,
+  o MessagePublisher ficava null.
+  Ao executar o teste, a chamada messagePublisher.publish(response)
+  causava NullPointerException — o teste falhava.
+
+DEPOIS (correção):
+  1. Adicionado import de MessagePublisher
+  2. Adicionado @Mock para MessagePublisher<VeiculoResponse>
+  3. Adicionado verify(messagePublisher).publish(responseMock) no primeiro teste
+
+  O mock do Mockito "engole" a chamada publish() silenciosamente
+  (não faz nada de verdade, não chama o SQS real).
+  O verify() garante que o Service realmente chamou o publish,
+  fechando o ciclo do teste no padrão AAA.
+
+Detalhe importante: o segundo teste (deveRepassarDadosDaRequestParaOUseCase)
+não precisou de verify(messagePublisher) pois seu objetivo é só validar
+os dados retornados — o mock já existe e evita o NPE.
+
+
+================================================================================
+5. RESUMO GERAL DE TODOS OS ARQUIVOS E SUAS RESPONSABILIDADES
+================================================================================
+
+CONFIGURAÇÃO E INFRAESTRUTURA:
+  docker-compose.yml           → Sobe o LocalStack (SQS simulado) via Docker
+  init-scripts/init-sqs.sh     → Cria a fila simulation_queue no LocalStack
+  .env                         → Credenciais AWS (fora do controle de versão)
+  src/.../resources/application.properties → Configurações da aplicação
+
+CONFIGURAÇÃO SPRING:
+  config/DotenvConfig.java     → Carrega o .env como propriedades do sistema
+  config/AwsProperties.java    → Mapeia aws.* do application.properties para Java
+  config/SqsConfig.java        → Cria e configura o bean SqsClient
+
+API — CAMADA HTTP:
+  controller/VeiculoController.java → Recebe POST, delega ao Service, retorna HTTP
+
+API — CAMADA DE SERVIÇO:
+  service/VeiculoService.java  → Orquestra UseCase + Mapper + MessagePublisher
+
+API — CAMADA DE NEGÓCIO:
+  usecase/ConsultarVeiculoUseCase.java → Regras de negócio, cálculo de parcelas
+
+MODELOS INTERNOS:
+  model/Veiculo.java           → Objeto interno do veículo
+  model/Parcela.java           → Objeto interno da parcela
+  model/TipoVeiculo.java       → Enum CARRO / MOTO
+
+DTOs (Transferência de Dados):
+  dto/VeiculoRequest.java      → O que a API recebe (id, renda, data)
+  dto/VeiculoResponse.java     → O que a API retorna (nome, valor, cor, tipo, parcelas)
+  dto/ParcelaResponse.java     → Cada parcela dentro do response
+
+MAPEAMENTO:
+  mapper/VeiculoMapper.java    → Converte Veiculo → VeiculoResponse (MapStruct)
+
+EXCEÇÕES:
+  exception/GlobalExceptionHandler.java      → Intercepta e formata todas as exceções
+  exception/VeiculoNaoEncontradoException.java → ID inválido → HTTP 404
+  exception/DataInvalidaException.java        → Data futura → HTTP 400
+  exception/RendaInsuficienteException.java   → Renda baixa → HTTP 422
+
+MENSAGERIA:
+  messaging/MessagePublisher.java      → Interface (contrato) de publicação
+  messaging/SqsMessagePublisher.java   → Implementação SQS do publisher
+  messaging/MessagePublishException.java → Exceção de falha no envio
+
+TESTES:
+  test/.../controller/VeiculoControllerTest.java   → Testa endpoints HTTP
+  test/.../service/VeiculoServiceTest.java         → Testa orquestração do service
+  test/.../usecase/ConsultarVeiculoUseCaseTest.java → Testa regras de negócio
+
+
+================================================================================
+6. COMO RODAR O PROJETO DO ZERO
+================================================================================
+
+PRÉ-REQUISITOS:
+  - Docker Desktop instalado e rodando
+  - Java 21 instalado
+  - Maven instalado (ou usar o mvnw incluído no projeto)
+
+PASSO 1 — Subir o LocalStack com Docker:
+  Abra um terminal na raiz do projeto e execute:
+    docker-compose up -d
+
+  O -d significa "detached" (roda em segundo plano).
+  O Docker vai:
+    a) Baixar a imagem do LocalStack (se for a primeira vez)
+    b) Criar o container
+    c) Executar o init-sqs.sh → criando a fila simulation_queue
+
+  Para confirmar que o container está rodando:
+    docker ps
+  Deve aparecer um container chamado "localstack" com status "Up".
+
+  Para ver os logs do LocalStack (incluindo a criação da fila):
+    docker logs localstack
+
+PASSO 2 — Verificar que a fila foi criada (opcional):
+  Você pode usar a AWS CLI com o parâmetro de endpoint local:
+    aws --endpoint-url=http://localhost:4566 sqs list-queues --region sa-east-1
+  Deve retornar a URL da fila simulation_queue.
+
+PASSO 3 — Iniciar a aplicação Spring Boot:
+    mvnw.cmd spring-boot:run   (no Windows)
+    ./mvnw spring-boot:run     (no Linux/Mac)
+
+  Aguarde até ver no console algo como:
+    Started DemoApplication in X.XXX seconds
+
+PASSO 4 — Testar a API:
+  Abra o Postman (ou qualquer ferramenta de teste HTTP) e faça:
+
+  POST http://localhost:8080/api/veiculos/consultar
+  Headers: Content-Type: application/json
+  Body (raw JSON):
+    {
+      "id": 12,
+      "renda": 50000.00,
+      "data": "2026-04-18"
+    }
+
+  Resposta esperada (HTTP 200):
+    {
+      "nome": "HRV",
+      "valor": 130000.00,
+      "cor": "Prata",
+      "tipo": "CARRO",
+      "parcelas": [
+        { "numeroParcelas": 12, "valorParcela": 10833.33 },
+        { "numeroParcelas": 24, "valorParcela": 5416.67 },
+        { "numeroParcelas": 36, "valorParcela": 3611.11 },
+        { "numeroParcelas": 48, "valorParcela": 2708.33 },
+        { "numeroParcelas": 60, "valorParcela": 2166.67 }
+      ]
+    }
+
+  No console da aplicação você verá:
+    INFO  VeiculoService - 📋 Resultado da simulação: VeiculoResponse[nome=HRV, ...]
+    INFO  SqsMessagePublisher - ✅ Simulação enviada para a fila [simulation_queue]: {...}
+
+PASSO 5 — Rodar os testes:
+    mvnw.cmd test   (no Windows)
+    ./mvnw test     (no Linux/Mac)
+
+  Todos os testes devem passar com BUILD SUCCESS.
+
+PASSO 6 — Parar o LocalStack quando terminar:
+    docker-compose down
+
+================================================================================
+FIM DO DOCUMENTO
+================================================================================

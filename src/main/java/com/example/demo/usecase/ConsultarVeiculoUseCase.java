@@ -6,6 +6,7 @@ import com.example.demo.exception.VeiculoNaoEncontradoException;
 import com.example.demo.model.Parcela;
 import com.example.demo.model.TipoVeiculo;
 import com.example.demo.model.Veiculo;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -13,7 +14,7 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
-
+@Slf4j
 @Component
 public class ConsultarVeiculoUseCase {
 
@@ -21,7 +22,7 @@ public class ConsultarVeiculoUseCase {
     private static final BigDecimal PERCENTUAL_MINIMO_RENDA = new BigDecimal("0.20");
 
     public Veiculo executar(Integer id, BigDecimal renda, LocalDate data) {
-
+        log.info("Executando consulta de veículo com ID: {}, Renda: {}, Data: {}", id, renda, data);
         if (data.isAfter(LocalDate.now())) {
             throw new DataInvalidaException("Data inválida: não é permitida data futura");
         }

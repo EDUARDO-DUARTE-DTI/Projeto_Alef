@@ -3,6 +3,7 @@ package com.example.demo.service;
 import com.example.demo.dto.VeiculoRequest;
 import com.example.demo.dto.VeiculoResponse;
 import com.example.demo.mapper.VeiculoMapper;
+import com.example.demo.messaging.MessagePublisher;
 import com.example.demo.model.TipoVeiculo;
 import com.example.demo.model.Veiculo;
 import com.example.demo.usecase.ConsultarVeiculoUseCase;
@@ -30,6 +31,9 @@ class VeiculoServiceTest {
     @Mock
     private VeiculoMapper veiculoMapper;
 
+    @Mock
+    private MessagePublisher<VeiculoResponse> messagePublisher;
+
     @InjectMocks
     private VeiculoService veiculoService;
 
@@ -53,6 +57,7 @@ class VeiculoServiceTest {
         assertEquals("HRV", resultado.nome());
         verify(consultarVeiculoUseCase).executar(12, new BigDecimal("50000.00"), data);
         verify(veiculoMapper).toResponse(veiculoMock);
+        verify(messagePublisher).publish(responseMock);
     }
 
     @Test
